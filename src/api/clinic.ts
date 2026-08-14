@@ -97,6 +97,7 @@ export type ClinicSession = Record<string, unknown> & {
   routingCandidates?: string[];
   stateHistory?: string[];
   dagBatches?: unknown;
+  agentRetries?: Record<string, AgentRetry> | AgentRetry[];
   recoveryReason?: string;
   tools?: unknown;
   tokenStats?: Record<string, number>;
@@ -127,6 +128,13 @@ export type ExecutionSpanView = {
   children?: ExecutionSpanView[];
   quality?: AgentQuality;
   attrs?: Record<string, unknown>;
+};
+
+export type AgentRetry = {
+  agent?: string;
+  attempt?: number;
+  maxRetries?: number;
+  status?: string;
 };
 
 export type StuckAgent = {

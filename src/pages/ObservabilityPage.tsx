@@ -10,6 +10,7 @@ import {
   GitBranch,
   Gauge,
   RefreshCw,
+  RotateCw,
   Wrench,
   Cpu,
   XCircle,
@@ -21,6 +22,7 @@ import {
   type ClinicSession,
   type ClinicSessionTask,
   type ExecutionSpanView,
+  type AgentRetry,
   type StuckAgent,
   type ToolMonitorRow,
 } from '../api/clinic';
@@ -54,9 +56,11 @@ const STATUS_TEXT: Record<string, string> = {
   STUCK: 'text-rose-700',
   SKIPPED: 'text-slate-400',
   completed: 'text-emerald-700',
+  degraded: 'text-amber-700',
   failed: 'text-rose-600',
   timeout: 'text-amber-700',
   started: 'text-indigo-600',
+  retrying: 'text-indigo-600',
 };
 
 const STATUS_LABEL: Record<string, string> = {
@@ -67,9 +71,11 @@ const STATUS_LABEL: Record<string, string> = {
   STUCK: '卡住',
   SKIPPED: '跳过',
   completed: '完成',
+  degraded: '降级',
   failed: '失败',
   timeout: '超时',
   started: '开始',
+  retrying: '重试中',
 };
 
 const REASON_LABEL: Record<string, string> = {
@@ -103,13 +109,13 @@ function qualityText(score?: number): string {
 
 function statusChip(status?: string): string {
   const raw = String(status ?? '').toLowerCase();
-  if (raw === 'running' || raw === 'started' || raw === 'recovering') {
+  if (raw === 'running' || raw === 'started' || raw === 'recovering' || raw === 'retrying') {
     return 'bg-indigo-50 text-indigo-700 border-indigo-100';
   }
   if (raw === 'failed' || raw === 'error' || raw === 'stuck') {
     return 'bg-rose-50 text-rose-700 border-rose-100';
   }
-  if (raw === 'timeout') return 'bg-amber-50 text-amber-800 border-amber-100';
+  if (raw === 'timeout' || raw === 'degraded') return 'bg-amber-50 text-amber-800 border-amber-100';
   if (raw === 'ok' || raw === 'completed') return 'bg-emerald-50 text-emerald-700 border-emerald-100';
   return 'bg-slate-50 text-slate-600 border-slate-100';
 }
@@ -191,7 +197,79 @@ function pipelinePreview(session: ClinicSession): string {
 
 function matchAgentSpan(spans: ExecutionSpanView[], agentName: string): ExecutionSpanView | undefined {
   const short = agentShortName(agentName).replace(/\(skipped\)$/i, '');
-  return spans.find((span) => agentShortName(span.name) === short);
+  for (let i = spans.length - 1; i >= 0; i -= 1) {
+    if (agentShortName(spans[i].name) === short) {
+      return spans[i];
+    }
+  }
+  return undefined;
+}
+
+function asRetries(session: ClinicSession): AgentRetry[] {
+  const raw = session.agentRetries;
+  if (Array.isArray(raw)) {
+    return raw.filter((row) => row && typeof row === 'object') as AgentRetry[];
+  }
+  if (raw && typeof raw === 'object') {
+    return Object.values(raw as Record<string, AgentRetry>);
+  }
+  return [];
+}
+
+function retryOf(retries: AgentRetry[], agentName: string): AgentRetry | undefined {
+  const short = agentShortName(agentName);
+  return retries.find((row) => agentShortName(String(row.agent)) === short);
+}
+
+function spanRetryMeta(span: ExecutionSpanView): { attempt: number; maxRetries: number; retry: boolean } {
+  const attrs = span.attrs && typeof span.attrs === 'object' ? span.attrs : {};
+  const attempt = Number(attrs.attempt ?? 0);
+  const maxRetries = Number(attrs.maxRetries ?? 0);
+  return {
+    attempt,
+    maxRetries,
+    retry: attrs.retry === true || attempt > 1,
+  };
+}
+
+function RetryBadge({
+  attempt,
+  maxRetries,
+  status,
+}: {
+  attempt?: number;
+  maxRetries?: number;
+  status?: string;
+}) {
+  const current = Number(attempt ?? 0);
+  const cap = Number(maxRetries ?? 0);
+  const kind = String(status || '');
+  if (current <= 1 && kind !== 'retrying' && kind !== 'exhausted' && kind !== 'recovered') {
+    return null;
+  }
+  const label =
+    kind === 'retrying'
+      ? `重试中 ${Math.max(1, current - 1)}/${cap}`
+      : kind === 'exhausted'
+        ? `重试耗尽 ${cap}/${cap}`
+        : kind === 'recovered'
+          ? `重试成功 ${Math.max(1, current - 1)}/${cap}`
+          : current > 1
+            ? `第 ${current} 次`
+            : null;
+  if (!label) return null;
+  const tone =
+    kind === 'exhausted'
+      ? 'bg-rose-50 text-rose-700 border-rose-100'
+      : kind === 'recovered'
+        ? 'bg-emerald-50 text-emerald-700 border-emerald-100'
+        : 'bg-indigo-50 text-indigo-700 border-indigo-100';
+  return (
+    <span className={`inline-flex items-center gap-0.5 text-[10px] font-medium border rounded-full px-1.5 py-0.5 ${tone}`}>
+      <RotateCw className={`w-3 h-3 ${kind === 'retrying' ? 'animate-spin' : ''}`} />
+      {label}
+    </span>
+  );
 }
 
 function pipelineStepStatus(
@@ -231,8 +309,9 @@ function statusLabel(status?: string): string {
   const raw = String(status ?? '');
   if (STATUS_LABEL[raw]) return STATUS_LABEL[raw];
   const lower = raw.toLowerCase();
-  if (lower === 'running' || lower === 'recovering') return '运行中';
+  if (lower === 'running' || lower === 'recovering' || lower === 'retrying') return '运行中';
   if (lower === 'completed') return '完成';
+  if (lower === 'degraded') return '降级';
   if (lower === 'failed' || lower === 'error') return '失败';
   return status || '未知';
 }
@@ -323,11 +402,14 @@ export function ObservabilityPage({ token }: { token: string | null }) {
     refresh,
   } = useObservability(token);
 
-  const stuckCount = sessions.filter((s) => Array.isArray(s.stuck) && s.stuck.length > 0).length;
+  const stuckCount = sessions.filter((s) => {
+    const st = String(s.status).toLowerCase();
+    return Array.isArray(s.stuck) && s.stuck.length > 0 && st === 'running';
+  }).length;
   const runningCount = sessions.filter((s) => String(s.status).toLowerCase() === 'running').length;
   const failedCount = sessions.filter((s) => {
     const st = String(s.status).toLowerCase();
-    return st === 'failed' || st === 'error';
+    return st === 'failed' || st === 'error' || st === 'degraded';
   }).length;
   const healthyCount = agents.filter((row) => row.healthy).length;
   const slowestP95 = agents.reduce((max, row) => Math.max(max, Number(row.p95Ms ?? 0)), 0);
@@ -409,6 +491,11 @@ export function ObservabilityPage({ token }: { token: string | null }) {
               const stuck = Array.isArray(session.stuck) ? (session.stuck as StuckAgent[]) : [];
               const inFlight = asStringList(session.inFlightAgents);
               const pipelineText = pipelinePreview(session);
+              const sessionStatus = String(session.status).toLowerCase();
+              const sessionError = session.error != null ? String(session.error) : '';
+              const retries = asRetries(session).filter(
+                (row) => Number(row.attempt) > 1 || row.status === 'retrying' || row.status === 'exhausted' || row.status === 'recovered'
+              );
               return (
                 <button
                   key={id}
@@ -423,11 +510,13 @@ export function ObservabilityPage({ token }: { token: string | null }) {
                   <div className="flex items-center justify-between gap-2">
                     <span
                       className={`text-[10px] font-bold ${
-                        String(session.status).toLowerCase() === 'running'
+                        sessionStatus === 'running'
                           ? 'text-indigo-600'
-                          : String(session.status).toLowerCase() === 'failed'
+                          : sessionStatus === 'failed' || sessionStatus === 'error'
                             ? 'text-rose-600'
-                            : 'text-emerald-700'
+                            : sessionStatus === 'degraded'
+                              ? 'text-amber-700'
+                              : 'text-emerald-700'
                       }`}
                     >
                       {statusLabel(String(session.status))}
@@ -448,12 +537,28 @@ export function ObservabilityPage({ token }: { token: string | null }) {
                       {pipelineText}
                     </div>
                   )}
-                  {inFlight.length > 0 && (
+                  {inFlight.length > 0 && sessionStatus === 'running' && (
                     <div className="mt-1 text-[10px] text-indigo-600">进行中 {inFlight.join(', ')}</div>
                   )}
-                  {stuck.length > 0 && (
+                  {sessionError && (
+                    <div className="mt-1 text-[10px] text-amber-800 font-medium line-clamp-2">{sessionError}</div>
+                  )}
+                  {stuck.length > 0 && sessionStatus === 'running' && (
                     <div className="mt-1 text-[10px] text-rose-700 font-medium">
                       卡住 {stuck.map((s) => `${s.agent}（${REASON_LABEL[String(s.reason)] || s.reason}）`).join('、')}
+                    </div>
+                  )}
+                  {retries.length > 0 && (
+                    <div className="mt-1.5 flex flex-wrap gap-1">
+                      {retries.map((row) => (
+                        <span key={String(row.agent)}>
+                          <RetryBadge
+                            attempt={row.attempt}
+                            maxRetries={row.maxRetries}
+                            status={row.status}
+                          />
+                        </span>
+                      ))}
                     </div>
                   )}
                 </button>
@@ -917,6 +1022,7 @@ function SessionDetail({ session, loading }: { session: ClinicSession; loading: 
   const batches = pipelineBatches(session);
   const executed = parseAgentList(session.pipeline);
   const pipelineCount = batches.reduce((sum, batch) => sum + batch.length, 0);
+  const retries = asRetries(session);
   const quality = avgSpanQuality(spans);
   const artifacts = session.artifacts && typeof session.artifacts === 'object' ? session.artifacts : {};
   const artifactEntries = Object.entries(artifacts);
@@ -960,7 +1066,7 @@ function SessionDetail({ session, loading }: { session: ClinicSession; loading: 
         </div>
       </div>
 
-      {stuck.length > 0 && (
+      {stuck.length > 0 && String(session.status).toLowerCase() === 'running' && (
         <div className="mx-4 mt-3 rounded-2xl border border-rose-100 bg-rose-50 px-3 py-2.5 shrink-0">
           {stuck.map((item) => (
             <div key={`${item.agent}-${item.reason}`} className="flex items-center gap-2 text-xs text-rose-800">
@@ -970,6 +1076,11 @@ function SessionDetail({ session, loading }: { session: ClinicSession; loading: 
               <span className="text-rose-600">{REASON_LABEL[String(item.reason)] || item.reason}</span>
             </div>
           ))}
+        </div>
+      )}
+      {session.error != null && String(session.error).trim() !== '' && (
+        <div className="mx-4 mt-3 rounded-2xl border border-amber-100 bg-amber-50 px-3 py-2.5 shrink-0 text-xs text-amber-900">
+          {String(session.error)}
         </div>
       )}
 
@@ -991,6 +1102,7 @@ function SessionDetail({ session, loading }: { session: ClinicSession; loading: 
                     {batch.map((name) => {
                       const st = pipelineStepStatus(name, spans, inFlight, executed, stuck, status);
                       const matched = matchAgentSpan(spans, name);
+                      const retry = retryOf(retries, name);
                       const parallel = batch.length > 1;
                       return (
                         <div
@@ -1011,6 +1123,11 @@ function SessionDetail({ session, loading }: { session: ClinicSession; loading: 
                               {formatMs(Number(matched?.durationMs))}
                             </span>
                           </div>
+                          {retry && (
+                            <div className="mt-1.5">
+                              <RetryBadge attempt={retry.attempt} maxRetries={retry.maxRetries} status={retry.status} />
+                            </div>
+                          )}
                         </div>
                       );
                     })}
@@ -1288,6 +1405,19 @@ function SpanCard({
   const quality = span.quality as AgentQuality | undefined;
   const failed = ['FAILED', 'TIMEOUT', 'STUCK', 'failed', 'timeout'].includes(status);
   const children = span.children || [];
+  const retryMeta = spanRetryMeta(span);
+  const retryStatus =
+    status === 'STARTED' && retryMeta.retry
+      ? 'retrying'
+      : status === 'OK' && retryMeta.retry
+        ? 'recovered'
+        : (status === 'TIMEOUT' || status === 'FAILED') && retryMeta.retry
+          ? retryMeta.attempt > retryMeta.maxRetries
+            ? 'exhausted'
+            : 'retrying'
+          : retryMeta.retry
+            ? 'retrying'
+            : undefined;
 
   return (
     <motion.div
@@ -1317,6 +1447,7 @@ function SpanCard({
               <span className={`ml-auto text-[10px] font-medium border rounded-full px-1.5 py-0.5 ${statusChip(status)}`}>
                 {STATUS_LABEL[status] || statusLabel(status)}
               </span>
+              <RetryBadge attempt={retryMeta.attempt} maxRetries={retryMeta.maxRetries} status={retryStatus} />
               <span className="text-[11px] font-mono text-slate-500 shrink-0">{formatMs(duration)}</span>
               <ChevronDown className={`w-4 h-4 text-slate-400 shrink-0 transition-transform ${expanded ? 'rotate-180' : ''}`} />
             </div>
