@@ -119,6 +119,40 @@ function statusForAction(action: string): AgentBoardTask['status'] {
   return 'active';
 }
 
+function actionFallback(action: string): string {
+  if (action === 'started') return '开始处理';
+  if (action === 'completed') return '已完成';
+  if (action === 'failed') return '执行失败';
+  if (action === 'timeout') return '超时';
+  if (action === 'skipped' || action.includes('skipped')) return '已跳过';
+  return action;
+}
+
+/** Drop session-wide prompt/result so each agent card keeps its own artifact / step detail. */
+function ownAgentCopy(
+  preferred: Array<unknown>,
+  shared: { prompt?: string | null; result?: string | null; error?: string | null },
+  action: string
+): string {
+  const banned = [shared.prompt, shared.result, shared.error]
+    .filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+    .map((s) => s.replace(/\s+/g, ' ').trim());
+  for (const item of preferred) {
+    if (item == null) continue;
+    const text = String(item).trim();
+    if (!text) continue;
+    const normalized = text.replace(/\s+/g, ' ').replace(/…$/, '').trim();
+    const isShared = banned.some((b) => {
+      if (normalized === b) return true;
+      if (text.endsWith('…') && b.startsWith(normalized) && normalized.length >= 24) return true;
+      return false;
+    });
+    if (isShared) continue;
+    return text;
+  }
+  return actionFallback(action);
+}
+
 function liveTaskId(sessionId: string, agentId: string): string {
   return `${sessionId}:${agentId}:live`;
 }
@@ -144,30 +178,36 @@ function parsePipelineAgents(pipeline: unknown): string[] {
 function tasksFromSession(session: ClinicSession): AgentBoardTask[] {
   const sessionId = String(session.sessionId ?? '');
   if (!sessionId) return [];
-  const prompt = session.prompt != null ? String(session.prompt) : undefined;
   const ts = Number(session.startedAt ?? session.elapsedMs ?? Date.now()) || Date.now();
   const sessionStatus = String(session.status ?? session.state ?? '');
   const artifacts = session.artifacts && typeof session.artifacts === 'object' ? session.artifacts : {};
+  const shared = {
+    prompt: session.prompt != null ? String(session.prompt) : undefined,
+    result: session.result != null ? String(session.result) : undefined,
+    error: session.error != null ? String(session.error) : undefined,
+  };
   const out: AgentBoardTask[] = [];
 
-  // Prefer explicit tasks array from snapshot if present
   if (Array.isArray(session.tasks)) {
     for (const raw of session.tasks) {
       const agentId = String(raw.agent ?? '');
       if (!agentId) continue;
       const action = String(raw.action ?? raw.status ?? 'completed');
-      const detail = String(raw.detail ?? artifacts[agentId] ?? session.result ?? action);
+      const detail = ownAgentCopy(
+        [artifacts[agentId], raw.detail],
+        shared,
+        action
+      );
       out.push({
         id: String(raw.id ?? `${sessionId}:${agentId}:${action}:${raw.ts ?? ts}`),
         sessionId,
         agentId,
         action,
-        text: truncateBubble(detail, 500) || `${agentId} · ${action}`,
+        text: truncateBubble(detail, 500) || `${agentId} · ${actionFallback(action)}`,
         description: detail,
         status: statusForAction(action),
         progress: progressForAction(action),
         ts: Number(raw.ts ?? ts),
-        prompt,
       });
     }
     return out;
@@ -178,54 +218,29 @@ function tasksFromSession(session: ClinicSession): AgentBoardTask[] {
 
   for (const agentId of uniqueAgents) {
     const skipped = agentsInPipe.some((a) => a === `${agentId}(skipped)`);
-    const artifact = artifacts[agentId];
-    const detail =
-      artifact ||
-      (skipped ? `${agentId}(skipped)` : undefined) ||
-      (typeof session.result === 'string' ? session.result : undefined) ||
-      (typeof session.error === 'string' ? session.error : undefined) ||
-      `${agentId} · ${sessionStatus || 'pipeline'}`;
-
-    const action =
-      sessionStatus === 'failed' || sessionStatus === 'FAILED'
+    const action = skipped
+      ? 'skipped'
+      : sessionStatus === 'failed' || sessionStatus === 'FAILED'
         ? 'failed'
         : sessionStatus === 'running'
           ? 'started'
           : 'completed';
+    const detail = ownAgentCopy(
+      [artifacts[agentId], skipped ? `${agentId}(skipped)` : undefined],
+      shared,
+      action
+    );
 
     out.push({
       id: `${sessionId}:${agentId}:hist`,
       sessionId,
       agentId,
       action,
-      text: truncateBubble(String(detail), 500) || `${agentId} · ${action}`,
+      text: truncateBubble(String(detail), 500) || `${agentId} · ${actionFallback(action)}`,
       description: String(detail),
       status: statusForAction(action),
       progress: progressForAction(action),
       ts,
-      prompt,
-    });
-  }
-
-  // Session-level result/error with no pipeline agents yet
-  if (out.length === 0 && (session.result || session.error || session.prompt)) {
-    const detail = String(session.error || session.result || session.prompt || '');
-    out.push({
-      id: `${sessionId}:session`,
-      sessionId,
-      agentId: 'orchestrator',
-      action: sessionStatus || 'session',
-      text: truncateBubble(detail, 500) || sessionId,
-      description: detail,
-      status:
-        sessionStatus === 'failed' || sessionStatus === 'FAILED'
-          ? 'failed'
-          : sessionStatus === 'running'
-            ? 'active'
-            : 'completed',
-      progress: sessionStatus === 'running' ? 35 : 100,
-      ts,
-      prompt,
     });
   }
 
@@ -276,6 +291,7 @@ export function useClinicAgents() {
     agentCount: 0,
     lastError: null,
   });
+  const [authToken, setAuthToken] = useState<string | null>(null);
 
   const requestLcdOpen = useCallback((sessionId: string) => {
     const sid = String(sessionId ?? '').trim();
@@ -387,6 +403,7 @@ export function useClinicAgents() {
     if (!tokenRef.current) {
       const auth = await login();
       tokenRef.current = auth.token;
+      setAuthToken(auth.token);
     }
     return tokenRef.current;
   }, []);
@@ -539,17 +556,17 @@ export function useClinicAgents() {
     const meta = boardMetaRef.current;
     const sessionId = String(event.sessionId ?? meta.activeSessionId ?? 'unknown');
     const id = liveTaskId(sessionId, agentId);
+    const own = ownAgentCopy([detail], { prompt: meta.prompt }, step);
     const task: AgentBoardTask = {
       id,
       sessionId,
       agentId,
       action: step,
-      text: truncateBubble(detail, 500) || `${agentId} · ${step}`,
-      description: detail,
+      text: truncateBubble(own, 500) || `${agentId} · ${actionFallback(step)}`,
+      description: own,
       status: statusForAction(step),
       progress: progressForAction(step),
       ts: Number(event.ts ?? Date.now()),
-      prompt: meta.prompt ?? undefined,
     };
     setTasksByAgent((prev) => {
       const list = prev[agentId] ? [...prev[agentId]] : [];
@@ -611,7 +628,6 @@ export function useClinicAgents() {
             status: 'active',
             progress: 35,
             ts: Number(event.ts ?? Date.now()),
-            prompt: boardMetaRef.current.prompt ?? undefined,
           };
           return { ...prev, [targetId]: [task] };
         }
@@ -751,18 +767,28 @@ export function useClinicAgents() {
       }
 
       if (sessionId) {
+        const arts = artifactsFromSession(event) || {};
         setTasksByAgent((prev) => {
           const next: Record<string, AgentBoardTask[]> = {};
           for (const [agentId, list] of Object.entries(prev as Record<string, AgentBoardTask[]>)) {
             next[agentId] = list.map((t) => {
               if (t.sessionId !== sessionId || t.status !== 'active') return t;
+              const own = ownAgentCopy(
+                [arts[agentId], t.description],
+                {
+                  prompt: boardMetaRef.current.prompt,
+                  result: resultRaw,
+                  error: failed ? String(event.error ?? resultRaw) : undefined,
+                },
+                ok ? 'completed' : 'failed'
+              );
               return {
                 ...t,
                 status: ok ? 'completed' : 'failed',
                 progress: 100,
                 action: ok ? 'completed' : 'failed',
-                description: detail || t.description,
-                text: truncateBubble(detail || t.description, 500) || t.text,
+                description: own,
+                text: truncateBubble(own, 500) || t.text,
                 ts: Number(event.ts ?? Date.now()),
               };
             });
@@ -847,6 +873,7 @@ export function useClinicAgents() {
   return {
     agents,
     status,
+    token: authToken,
     tasksByAgent,
     boardMeta,
     lastSessionData,

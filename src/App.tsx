@@ -14,13 +14,16 @@ import {
   Clock,
   XCircle,
   Sparkles,
-  Sliders
+  Sliders,
+  Building2,
+  Radio
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { VirtualOffice, OFFICE_ZONES } from './components/VirtualOffice';
 import { useClinicAgents } from './hooks/useClinicAgents';
 import { AgentManagerModal } from './components/AgentManagerModal';
 import { ResultBigScreenModal, TaskResultData } from './components/ResultBigScreenModal';
+import { ObservabilityPage } from './pages/ObservabilityPage';
 import { MiniatureWorker } from './types';
 
 function formatTs(ts: number): string {
@@ -32,16 +35,29 @@ function formatTs(ts: number): string {
   }
 }
 
+const ACTION_LABEL: Record<string, string> = {
+  started: '处理中',
+  completed: '完成',
+  failed: '失败',
+  timeout: '超时',
+  skipped: '跳过',
+  log: '日志',
+  idle: '空闲',
+};
+
 export default function App() {
   const isDark = false;
-  const { 
-    agents, 
-    status, 
-    tasksByAgent, 
+  const {
+    agents,
+    status,
+    token,
+    tasksByAgent,
     boardMeta,
     lastSessionData,
     lcdOpenSignal,
   } = useClinicAgents();
+
+  const [moduleId, setModuleId] = useState<'office' | 'monitor'>('office');
 
   const [currentSprint, setCurrentSprint] = useState<'none' | 'focus' | 'meeting' | 'coffee'>('none');
   const [selectedZoneId, setSelectedZoneId] = useState<string | null>(null);
@@ -61,6 +77,13 @@ export default function App() {
   const autoOpenedRef = useRef<string | null>(null);
 
   useEffect(() => {
+    if (moduleId !== 'office') {
+      setIsResultBigScreenOpen(false);
+    }
+  }, [moduleId]);
+
+  useEffect(() => {
+    if (moduleId !== 'office') return;
     const sessionId = lcdOpenSignal?.sessionId;
     if (!sessionId || !lastSessionData) return;
     if (lastSessionData.sessionId !== sessionId) return;
@@ -71,7 +94,7 @@ export default function App() {
       handleTriggerResultBigScreen();
     }, 50);
     return () => window.clearTimeout(t);
-  }, [lcdOpenSignal?.seq, lcdOpenSignal?.sessionId, lastSessionData?.sessionId]);
+  }, [moduleId, lcdOpenSignal?.seq, lcdOpenSignal?.sessionId, lastSessionData?.sessionId]);
 
   // Trigger Liquid Crystal Result Screen — built from real pipeline data
   const handleTriggerResultBigScreen = (customTitle?: string) => {
@@ -83,7 +106,8 @@ export default function App() {
     const artifactEntries = sd?.artifacts ? Object.entries(sd.artifacts) : [];
     const highlights: string[] = artifactEntries.length
       ? artifactEntries.map(([category, text]) => {
-          const preview = text.length > 280 ? `${text.slice(0, 280)}…` : text;
+          const value = String(text);
+          const preview = value.length > 280 ? `${value.slice(0, 280)}…` : value;
           return `${category}: ${preview}`;
         })
       : workersInfo
@@ -95,7 +119,7 @@ export default function App() {
 
     // Prefer full artifacts for LCD body; fall back to session result
     const artifactText = artifactEntries.length
-      ? artifactEntries.map(([category, text]) => `## ${category}\n${text.trim()}`).join('\n\n')
+      ? artifactEntries.map(([category, text]) => `## ${category}\n${String(text).trim()}`).join('\n\n')
       : '';
     const resultText = artifactText || sd?.result || '';
     const errorText = sd?.error || '';
@@ -123,7 +147,7 @@ export default function App() {
       metrics: (artifactEntries.length
         ? artifactEntries.map(([category, text]) => ({
             label: category,
-            value: `${text.length} 字`,
+            value: `${String(text).length} 字`,
             change: 'completed',
             isPositive: true,
           }))
@@ -159,6 +183,7 @@ export default function App() {
   );
 
   const filteredWorkers = workersInfo
+    .filter((worker) => worker.tasks.length > 0)
     .map((worker) => ({
       ...worker,
       todos: worker.tasks,
@@ -207,7 +232,44 @@ export default function App() {
     .join(' · ') || `${agents.length} 名智能体`;
 
   return (
-    <div className="min-h-screen font-sans bg-slate-50 text-slate-900 flex flex-col overflow-hidden h-screen select-none">
+    <div className="min-h-screen font-sans bg-slate-50 text-slate-900 flex overflow-hidden h-screen select-none">
+      <aside className="w-14 shrink-0 border-r border-slate-200 bg-white flex flex-col items-center py-3 gap-2 z-20">
+        <div className="w-8 h-8 rounded-xl bg-indigo-600 text-white text-[11px] font-display font-bold flex items-center justify-center mb-2">
+          VO
+        </div>
+        <button
+          type="button"
+          onClick={() => setModuleId('office')}
+          aria-label="虚拟办公室"
+          aria-current={moduleId === 'office'}
+          className={`cursor-pointer w-10 h-10 rounded-xl flex items-center justify-center transition-colors ${
+            moduleId === 'office'
+              ? 'bg-indigo-50 text-indigo-700 border border-indigo-100'
+              : 'text-slate-400 hover:bg-slate-50 hover:text-slate-600'
+          }`}
+        >
+          <Building2 className="w-5 h-5" />
+        </button>
+        <button
+          type="button"
+          onClick={() => setModuleId('monitor')}
+          aria-label="智能体监控"
+          aria-current={moduleId === 'monitor'}
+          className={`cursor-pointer w-10 h-10 rounded-xl flex items-center justify-center transition-colors ${
+            moduleId === 'monitor'
+              ? 'bg-indigo-50 text-indigo-700 border border-indigo-100'
+              : 'text-slate-400 hover:bg-slate-50 hover:text-slate-600'
+          }`}
+        >
+          <Radio className="w-5 h-5" />
+        </button>
+      </aside>
+
+      {moduleId === 'monitor' ? (
+        <div className="flex-1 min-w-0">
+          <ObservabilityPage token={token} />
+        </div>
+      ) : (
       <main className="flex-1 w-full h-full flex overflow-hidden z-10 bg-slate-100">
         
         {/* LEFT 70%: 3D Virtual Office Canvas */}
@@ -426,20 +488,10 @@ export default function App() {
                                     </div>
                                     {task.action && (
                                       <span className="px-2 py-0.5 rounded-full bg-slate-100 border border-slate-200">
-                                        {task.action}
-                                      </span>
-                                    )}
-                                    {task.sessionId && (
-                                      <span className="px-2 py-0.5 rounded-full bg-slate-100 border border-slate-200 truncate max-w-[120px]">
-                                        {task.sessionId}
+                                        {ACTION_LABEL[task.action] || task.action}
                                       </span>
                                     )}
                                   </div>
-                                  {task.prompt && (
-                                    <div className="text-xs text-slate-500 border-t border-slate-100 pt-2 mt-0.5">
-                                      prompt: {task.prompt}
-                                    </div>
-                                  )}
                                 </div>
                               </motion.div>
                             )}
@@ -462,7 +514,7 @@ export default function App() {
                       />
                     </div>
                     <span className="text-[10px] font-mono text-slate-400 font-medium">
-                      {activeTask?.action ?? 'idle'}
+                      {ACTION_LABEL[activeTask?.action ?? ''] || activeTask?.action || 'idle'}
                     </span>
                   </div>
                 </div>
@@ -473,14 +525,15 @@ export default function App() {
               <div className="flex flex-col items-center justify-center py-12 px-4 text-center">
                 <Users className="w-10 h-10 text-slate-300 mb-2" />
                 <span className="text-xs font-medium text-slate-500">
-                  {status.registryOnline ? '暂无已注册智能体或匹配任务' : '等待 Registry…'}
+                  {status.registryOnline ? '暂无流水线任务' : '等待 Registry…'}
                 </span>
-                <span className="text-[10px] text-slate-400 mt-1">任务来自编排会话 / SSE</span>
+                <span className="text-[10px] text-slate-400 mt-1">有智能体开始处理后会出现在这里</span>
               </div>
             )}
           </div>
         </div>
       </main>
+      )}
 
       {/* OVERLAY MODALS */}
       {/* 👥 Agent Manager Modal */}
@@ -494,13 +547,14 @@ export default function App() {
         onResetAgents={() => {}}
       />
 
-      {/* 📺 Compact Liquid Crystal Result Display Screen Modal */}
-      <ResultBigScreenModal
-        isOpen={isResultBigScreenOpen}
-        onClose={() => setIsResultBigScreenOpen(false)}
-        resultData={currentTaskResult}
-        onRerun={() => handleTriggerResultBigScreen('🔄 重新生成的协同任务分析成果')}
-      />
+      {moduleId === 'office' && (
+        <ResultBigScreenModal
+          isOpen={isResultBigScreenOpen}
+          onClose={() => setIsResultBigScreenOpen(false)}
+          resultData={currentTaskResult}
+          onRerun={() => handleTriggerResultBigScreen('🔄 重新生成的协同任务分析成果')}
+        />
+      )}
     </div>
   );
 }
